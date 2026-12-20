@@ -1,15 +1,14 @@
 import asyncio
 import gc
 import hashlib
+import json
 import logging
 import os
 import re
+import signal
 from typing import Optional
 
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
-
+import tornado.web
 from telegram import InputMediaPhoto, Update
 from telegram.constants import ChatAction, ChatType
 from telegram.ext import (
@@ -20,13 +19,12 @@ from telegram.ext import (
     filters,
 )
 
-import mse_chart
-
 logging.basicConfig(
     format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
     level=logging.INFO,
 )
 logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("tornado.access").setLevel(logging.WARNING)
 logger = logging.getLogger("mse_render_bot")
 
 ALLOWED_MESSAGE_FILTER = filters.UpdateType.MESSAGE | filters.UpdateType.CHANNEL_POST
@@ -39,6 +37,25 @@ TICKER_MSG_RE = re.compile(
 CHART_LOCK = asyncio.Lock()
 TICKER_MAP_CACHE: dict = {}
 
+# Хүнд сангуудыг (matplotlib, pandas, numpy) асах үед биш, хэрэгтэй мөчид нь ачаална
+_MSE_CHART = None
+_PLT = None
+
+
+def _load_chart_modules():
+    global _MSE_CHART, _PLT
+    if _MSE_CHART is None:
+        logger.info("Чартын сангуудыг ачаалж байна...")
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        import mse_chart
+
+        _PLT = plt
+        _MSE_CHART = mse_chart
+        logger.info("Чартын сангууд ачаалагдаж дууслаа.")
+    return _MSE_CHART, _PLT
+
 
 async def get_ticker_map(force_refresh: bool = False) -> dict:
     global TICKER_MAP_CACHE
@@ -48,16 +65,19 @@ async def get_ticker_map(force_refresh: bool = False) -> dict:
     async with CHART_LOCK:
         if TICKER_MAP_CACHE and not force_refresh:
             return TICKER_MAP_CACHE
-        TICKER_MAP_CACHE = await asyncio.to_thread(
-            mse_chart.build_ticker_map, force_refresh
-        )
+
+        def _fetch():
+            mse_chart, _ = _load_chart_modules()
+            return mse_chart.build_ticker_map(force_refresh)
+
+        TICKER_MAP_CACHE = await asyncio.to_thread(_fetch)
         return TICKER_MAP_CACHE
 
 
 def _generate_charts_low_mem(
     ticker: str, timeframe: Optional[str]
 ) -> tuple[str, list[tuple[str, bytes]]]:
-    """Өгөгдөл татаж чарт тус бүрийн дараа санах ойг цэвэрлэж байтаар буцаана."""
+    mse_chart, plt = _load_chart_modules()
     logger.info("Дата татаж эхэллээ: %s (%s)", ticker, timeframe or "ALL")
     df, company_name = mse_chart.fetch_by_ticker(ticker)
     if df.empty:
@@ -285,7 +305,41 @@ async def text_message_handler(update: Update, context: ContextTypes.DEFAULT_TYP
     await send_charts(update, context, ticker, timeframe, strict_unknown=is_private)
 
 
-def main() -> None:
+class HealthHandler(tornado.web.RequestHandler):
+    def get(self):
+        self.set_status(200)
+        self.write("OK")
+
+    def head(self):
+        self.set_status(200)
+
+
+class TelegramWebhookHandler(tornado.web.RequestHandler):
+    def initialize(self, ptb_app, secret_token: str):
+        self.ptb_app = ptb_app
+        self.secret_token = secret_token
+
+    async def post(self):
+        header_secret = self.request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
+        if self.secret_token and header_secret != self.secret_token:
+            self.set_status(403)
+            self.write("Forbidden")
+            return
+
+        try:
+            data = json.loads(self.request.body.decode("utf-8"))
+            update = Update.de_json(data, self.ptb_app.bot)
+            if update is not None:
+                await self.ptb_app.update_queue.put(update)
+            self.set_status(200)
+            self.write("OK")
+        except Exception:
+            logger.exception("Webhook update уншихад алдаа гарлаа")
+            self.set_status(500)
+            self.write("Error")
+
+
+async def run_server() -> None:
     token = os.environ.get("BOT_TOKEN", "").strip()
     if not token:
         raise ValueError("BOT_TOKEN орчны хувьсагч тохируулагдаагүй байна.")
@@ -302,9 +356,10 @@ def main() -> None:
     secret_token = hashlib.sha256(f"secret:{token}".encode("utf-8")).hexdigest()[:32]
     webhook_url = f"{external_url}/{webhook_path}"
 
-    app = (
+    ptb_app = (
         ApplicationBuilder()
         .token(token)
+        .updater(None)
         .connect_timeout(30.0)
         .read_timeout(120.0)
         .write_timeout(120.0)
@@ -312,24 +367,56 @@ def main() -> None:
         .concurrent_updates(True)
         .build()
     )
-    app.add_handler(CommandHandler("ping", ping_command, filters=ALLOWED_MESSAGE_FILTER))
-    app.add_handler(CommandHandler(["start", "help"], start_command, filters=ALLOWED_MESSAGE_FILTER))
-    app.add_handler(CommandHandler(["c", "chart"], chart_command, filters=ALLOWED_MESSAGE_FILTER))
-    app.add_handler(CommandHandler("refresh", refresh_command, filters=ALLOWED_MESSAGE_FILTER))
-    app.add_handler(
+    ptb_app.add_handler(CommandHandler("ping", ping_command, filters=ALLOWED_MESSAGE_FILTER))
+    ptb_app.add_handler(CommandHandler(["start", "help"], start_command, filters=ALLOWED_MESSAGE_FILTER))
+    ptb_app.add_handler(CommandHandler(["c", "chart"], chart_command, filters=ALLOWED_MESSAGE_FILTER))
+    ptb_app.add_handler(CommandHandler("refresh", refresh_command, filters=ALLOWED_MESSAGE_FILTER))
+    ptb_app.add_handler(
         MessageHandler(ALLOWED_MESSAGE_FILTER & filters.TEXT & ~filters.COMMAND, text_message_handler)
     )
 
-    logger.info("MSE Telegram бот Webhook горимоор аслаа: %s (port=%d)", external_url, port)
-    app.run_webhook(
-        listen="0.0.0.0",
-        port=port,
-        url_path=webhook_path,
-        webhook_url=webhook_url,
-        secret_token=secret_token,
-        allowed_updates=["message", "channel_post"],
-        drop_pending_updates=False,
-    )
+    web_app = tornado.web.Application([
+        (r"/", HealthHandler),
+        (r"/health", HealthHandler),
+        (
+            rf"/{webhook_path}",
+            TelegramWebhookHandler,
+            {"ptb_app": ptb_app, "secret_token": secret_token},
+        ),
+    ])
+
+    stop_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, stop_event.set)
+        except NotImplementedError:
+            pass
+
+    async with ptb_app:
+        await ptb_app.start()
+        http_server = web_app.listen(port, address="0.0.0.0")
+        logger.info("HTTP сервер порт %d дээр аслаа: %s", port, external_url)
+
+        await ptb_app.bot.set_webhook(
+            url=webhook_url,
+            secret_token=secret_token,
+            allowed_updates=["message", "channel_post"],
+            drop_pending_updates=False,
+        )
+        logger.info("Webhook амжилттай бүртгэгдлээ.")
+
+        try:
+            await stop_event.wait()
+        finally:
+            logger.info("Серверийг зогсоож байна...")
+            http_server.stop()
+            await ptb_app.stop()
+            logger.info("Сервер амжилттай зогслоо.")
+
+
+def main() -> None:
+    asyncio.run(run_server())
 
 
 if __name__ == "__main__":
