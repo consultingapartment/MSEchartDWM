@@ -24,7 +24,11 @@ logging.basicConfig(
     format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
     level=logging.INFO,
 )
+logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger("mse_render_bot")
+
+# Хувийн чат, групп болон сувгийн шинэ мессежийг хүлээн авна
+ALLOWED_MESSAGE_FILTER = filters.UpdateType.MESSAGE | filters.UpdateType.CHANNEL_POST
 
 TICKER_MSG_RE = re.compile(
     r"^[#$]?([A-Za-z0-9.\-]{1,12})(?:\s+(1D|1W|1M))?$",
@@ -76,14 +80,15 @@ async def send_charts(
     timeframe: Optional[str] = None,
     strict_unknown: bool = True,
 ) -> None:
-    if not update.message:
+    msg = update.effective_message
+    if not msg:
         return
 
     ticker = ticker.strip().upper()
     timeframe = timeframe.strip().upper() if timeframe else None
 
     if timeframe and timeframe not in ("1D", "1W", "1M"):
-        await update.message.reply_text("Timeframe нь зөвхөн 1D, 1W эсвэл 1M байна.")
+        await msg.reply_text("Timeframe нь зөвхөн 1D, 1W эсвэл 1M байна.")
         return
 
     tmap = await get_ticker_map()
@@ -92,19 +97,22 @@ async def send_charts(
             return
         tmap = await get_ticker_map(force_refresh=True)
         if ticker not in tmap:
-            await update.message.reply_text(
+            await msg.reply_text(
                 f"'{ticker}' тикер open.mse.mn жагсаалтаас олдсонгүй."
             )
             return
 
     tf_label = timeframe if timeframe else "1D / 1W / 1M"
-    status_msg = await update.message.reply_text(
+    status_msg = await msg.reply_text(
         f"{ticker} ({tf_label}) өгөгдөл татаж чарт зурж байна..."
     )
 
     try:
-        if update.effective_chat:
-            await update.effective_chat.send_action(ChatAction.UPLOAD_PHOTO)
+        if update.effective_chat and update.effective_chat.type != ChatType.CHANNEL:
+            try:
+                await update.effective_chat.send_action(ChatAction.UPLOAD_PHOTO)
+            except Exception:
+                pass
 
         async with CHART_LOCK:
             company_name, images = await asyncio.to_thread(
@@ -115,7 +123,7 @@ async def send_charts(
 
         if len(images) == 1:
             tf, img_bytes = images[0]
-            await update.message.reply_photo(
+            await msg.reply_photo(
                 photo=img_bytes,
                 caption=f"{title} | {tf}",
             )
@@ -127,7 +135,7 @@ async def send_charts(
                 )
                 for idx, (tf, img_bytes) in enumerate(images)
             ]
-            await update.message.reply_media_group(media=media_group)
+            await msg.reply_media_group(media=media_group)
 
         try:
             await status_msg.delete()
@@ -139,13 +147,14 @@ async def send_charts(
         try:
             await status_msg.edit_text(f"{ticker} чарт үүсгэхэд алдаа гарлаа: {exc}")
         except Exception:
-            await update.message.reply_text(f"{ticker} чарт үүсгэхэд алдаа гарлаа: {exc}")
+            await msg.reply_text(f"{ticker} чарт үүсгэхэд алдаа гарлаа: {exc}")
 
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not update.message:
+    msg = update.effective_message
+    if not msg:
         return
-    await update.message.reply_text(
+    await msg.reply_text(
         "МХБ (open.mse.mn) техникийн чарт бот.\n\n"
         "Ашиглах хэлбэр:\n"
         "• AARD — 1D, 1W, 1M гурван чарт зэрэг авна\n"
@@ -156,10 +165,11 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
 
 async def chart_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not update.message:
+    msg = update.effective_message
+    if not msg:
         return
     if not context.args:
-        await update.message.reply_text("Ашиглах заавар: /c ТИКР [1D|1W|1M]\nЖишээ: /c AARD 1D")
+        await msg.reply_text("Ашиглах заавар: /c ТИКР [1D|1W|1M]\nЖишээ: /c AARD 1D")
         return
 
     ticker = context.args[0].lstrip("#$")
@@ -168,28 +178,32 @@ async def chart_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
 
 async def refresh_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not update.message:
+    msg = update.effective_message
+    if not msg:
         return
-    msg = await update.message.reply_text("open.mse.mn тикрийн жагсаалтыг шинэчилж байна...")
+    status = await msg.reply_text("open.mse.mn тикрийн жагсаалтыг шинэчилж байна...")
     try:
         tmap = await get_ticker_map(force_refresh=True)
-        await msg.edit_text(f"Шинэчлэгдлээ. Нийт {len(tmap)} үнэт цаас бүртгэгдсэн байна.")
+        await status.edit_text(f"Шинэчлэгдлээ. Нийт {len(tmap)} үнэт цаас бүртгэгдсэн байна.")
     except Exception as exc:
-        await msg.edit_text(f"Жагсаалт шинэчлэхэд алдаа гарлаа: {exc}")
+        await status.edit_text(f"Жагсаалт шинэчлэхэд алдаа гарлаа: {exc}")
 
 
 async def text_message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not update.message or not update.message.text:
+    msg = update.effective_message
+    if not msg or not msg.text:
         return
 
-    text = update.message.text.strip()
+    text = msg.text.strip()
     match = TICKER_MSG_RE.match(text)
     if not match:
         return
 
     ticker, timeframe = match.group(1), match.group(2)
-    is_private = update.effective_chat and update.effective_chat.type == ChatType.PRIVATE
-    await send_charts(update, ticker, timeframe, strict_unknown=bool(is_private))
+    is_private = bool(
+        update.effective_chat and update.effective_chat.type == ChatType.PRIVATE
+    )
+    await send_charts(update, ticker, timeframe, strict_unknown=is_private)
 
 
 def main() -> None:
@@ -210,10 +224,12 @@ def main() -> None:
     webhook_url = f"{external_url}/{webhook_path}"
 
     app = ApplicationBuilder().token(token).build()
-    app.add_handler(CommandHandler(["start", "help"], start_command))
-    app.add_handler(CommandHandler(["c", "chart"], chart_command))
-    app.add_handler(CommandHandler("refresh", refresh_command))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_message_handler))
+    app.add_handler(CommandHandler(["start", "help"], start_command, filters=ALLOWED_MESSAGE_FILTER))
+    app.add_handler(CommandHandler(["c", "chart"], chart_command, filters=ALLOWED_MESSAGE_FILTER))
+    app.add_handler(CommandHandler("refresh", refresh_command, filters=ALLOWED_MESSAGE_FILTER))
+    app.add_handler(
+        MessageHandler(ALLOWED_MESSAGE_FILTER & filters.TEXT & ~filters.COMMAND, text_message_handler)
+    )
 
     logger.info("MSE Telegram бот Webhook горимоор аслаа: %s (port=%d)", external_url, port)
     app.run_webhook(
@@ -222,6 +238,7 @@ def main() -> None:
         url_path=webhook_path,
         webhook_url=webhook_url,
         secret_token=secret_token,
+        allowed_updates=["message", "channel_post"],
         drop_pending_updates=False,
     )
 
