@@ -302,8 +302,8 @@ def _fit_sorted_markov(r_series: pd.Series, search_reps: int = 4):
     """3 дэглэмийн Markov-Switching (сүүлийн 1,500 хүртэлх өдрөөр, ухарвал 2 дэглэм)."""
     r_sub = r_series.iloc[-1500:]
     for k_reg, labels in (
-        (3, ["Нам (Low Vol)", "Идэвхтэй (Mid Vol)", "Шок (High Vol)"]),
-        (2, ["Нам (Low Vol)", "Өндөр (High Vol)"]),
+        (3, ["Нам (Бага хэлбэлзэл)", "Идэвхтэй (Дунд хэлбэлзэл)", "Шок (Өндөр хэлбэлзэл)"]),
+        (2, ["Нам (Бага хэлбэлзэл)", "Өндөр хэлбэлзэл"]),
     ):
         try:
             ms = MarkovRegression(r_sub.values, k_regimes=k_reg, trend="c", switching_variance=True)
@@ -355,27 +355,33 @@ def _plot_qq(ax, best_name: str, am, res) -> None:
                 slope, intercept = np.polyfit(theo_q, std_z, 1)
                 ax.scatter(theo_q, std_z, s=12, color="#1f77b4", alpha=0.8)
                 ax.plot(theo_q, slope * theo_q + intercept, color="#d62728", lw=1.2)
-                ax.set_xlabel("Theoretical quantiles (Skew-t)")
-                ax.set_ylabel("Ordered Values")
-                ax.set_title(f"QQ-Plot vs Skew-t (η={eta:.2f}, λ={lam:+.2f}) | {best_name}")
+                ax.set_xlabel("Онолын квантил (Skew-t)")
+                ax.set_ylabel("Эрэмбэлэгдсэн утга")
+                ax.set_title(f"QQ-Plot — Skew-t (η={eta:.2f}, λ={lam:+.2f}) | {best_name}")
                 ax.grid(alpha=0.3)
                 return
         except Exception:
             pass
         stats.probplot(std_z, dist=stats.t, sparams=(eta,), plot=ax)
-        ax.set_title(f"QQ-Plot vs Student-t (df={eta:.2f}) | {best_name}")
+        ax.set_xlabel("Онолын квантил (Student-t)")
+        ax.set_ylabel("Эрэмбэлэгдсэн утга")
+        ax.set_title(f"QQ-Plot — Student-t (df={eta:.2f}) | {best_name}")
         ax.grid(alpha=0.3)
         return
 
     if ("student" in dist_name or "t" in dist_name) and "nu" in params:
         nu = max(float(params["nu"]), 2.05)
         stats.probplot(std_z, dist=stats.t, sparams=(nu,), plot=ax)
-        ax.set_title(f"QQ-Plot vs Student-t (df={nu:.2f}) | {best_name}")
+        ax.set_xlabel("Онолын квантил (Student-t)")
+        ax.set_ylabel("Эрэмбэлэгдсэн утга")
+        ax.set_title(f"QQ-Plot — Student-t (df={nu:.2f}) | {best_name}")
         ax.grid(alpha=0.3)
         return
 
     stats.probplot(std_z, dist="norm", plot=ax)
-    ax.set_title(f"QQ-Plot vs Normal | {best_name}")
+    ax.set_xlabel("Онолын квантил (Хэвийн тархалт)")
+    ax.set_ylabel("Эрэмбэлэгдсэн утга")
+    ax.set_title(f"QQ-Plot — Хэвийн тархалт | {best_name}")
     ax.grid(alpha=0.3)
 
 
@@ -451,12 +457,12 @@ def generate_quant_dashboard(
         axes[0, 0].legend(fontsize=8)
         axes[0, 0].grid(alpha=0.3)
 
-        # (2) Garman-Klass vs GJR-GARCH волатильность
+        # (2) Garman-Klass ба GJR-GARCH өдрийн хэлбэлзэл
         gjr_vol_s = gjr_res.conditional_volatility.dropna()
         common_idx = df.index.intersection(gjr_vol_s.index)[-250:]
-        axes[0, 1].plot(common_idx, df.loc[common_idx, "gk_vol"], label="Garman-Klass (Realized)", color="#7f7f7f", alpha=0.6, lw=0.9)
+        axes[0, 1].plot(common_idx, df.loc[common_idx, "gk_vol"], label="Garman-Klass (Бодит)", color="#7f7f7f", alpha=0.6, lw=0.9)
         axes[0, 1].plot(common_idx, gjr_vol_s.loc[common_idx], label=gjr_key, color="#d62728", lw=1.3)
-        axes[0, 1].set_title("Бодит (Garman-Klass) ба GJR-GARCH өдрийн волатильность (%)")
+        axes[0, 1].set_title("Бодит (Garman-Klass) ба GJR-GARCH өдрийн хэлбэлзэл (%)")
         axes[0, 1].legend(fontsize=8)
         axes[0, 1].grid(alpha=0.3)
 
@@ -473,7 +479,7 @@ def generate_quant_dashboard(
         axes[1, 0].legend(fontsize=8)
         axes[1, 0].grid(alpha=0.3)
 
-        # (4) FHS Bootstrap 20 өдрийн Фан-Чарт
+        # (4) FHS Bootstrap 20 өдрийн таамаглалын бүс
         days = np.arange(1, price_paths.shape[1] + 1)
         p5, p25, p50, p75, p95 = np.percentile(price_paths, [5, 25, 50, 75, 95], axis=0)
         axes[1, 1].fill_between(days, p5, p95, color="#1f77b4", alpha=0.15, label="5%–95% бүс")
@@ -534,7 +540,7 @@ def generate_quant_dashboard(
     med20 = float(np.median(price_paths[:, -1]))
     lines = [
         f"Quant ({df.index.max().date()}) | Ханш: {p0:,.0f}₮ | Chandelier SL: {chand:,.0f}₮",
-        f"GJR Vol(1д): {vol1:.2f}% | 95% VaR: {-var95_1d:+.2f}% | CVaR: {-cvar95_1d:+.2f}% | WF давсан: {int(breach.sum())}/{len(wf_df)}",
+        f"GJR хэлбэлзэл (1ө): {vol1:.2f}% | 95% VaR: {-var95_1d:+.2f}% | CVaR: {-cvar95_1d:+.2f}% | WF давсан: {int(breach.sum())}/{len(wf_df)}",
         f"Дэглэм: {regime_str} | 20ө медиан: {med20:,.0f}₮",
     ]
     if net_be is not None:
