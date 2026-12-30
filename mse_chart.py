@@ -5,15 +5,12 @@
   3) Дэд панел 2: RSI(14) (30/50/70 түвшин)
   4) Дэд панел 3: MACD(12, 26, 9) + Histogram
 зурсан 1D / 1W / 1M чарт үүсгэнэ.
-
-Ашиглалт:
-    generate_chart("AARD")          # 1D, 1W, 1M гурвыг зэрэг үүсгэнэ
-    generate_chart("KHAN", "1D")    # Зөвхөн 1D үүсгэнэ
-    generate_chart("APU", "1M")     # Зөвхөн 1M үүсгэнэ
 """
 import json
 import os
 import re
+import matplotlib
+matplotlib.use("Agg")
 import numpy
 import pandas
 import requests
@@ -52,7 +49,6 @@ class MseClient:
         self.session_token = None
 
     def _fetch_session_token(self, referer_url):
-        # 1) Үндсэн хуудаснаас XSRF-TOKEN, openmse-session cookie авах
         r_page = self.session.get(
             referer_url,
             headers={
@@ -65,7 +61,6 @@ class MseClient:
         )
         r_page.raise_for_status()
 
-        # 2) POST /api/auth/session-token дуудаж токен авах
         r_tok = self.session.post(
             "https://open.mse.mn/api/auth/session-token",
             data=b"",
@@ -114,7 +109,6 @@ class MseClient:
 
         r = _do_request()
 
-        # 403 SESSION_REQUIRED ирвэл токеныг нэг удаа шинэчлээд дахин оролдоно
         if r.status_code == 403:
             try:
                 body = r.json()
@@ -137,8 +131,13 @@ MSE = MseClient()
 # ======================================================================
 def build_ticker_map(force_refresh=False):
     if os.path.exists(CACHE_FILE) and not force_refresh:
-        with open(CACHE_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
+        try:
+            with open(CACHE_FILE, "r", encoding="utf-8") as f:
+                cached = json.load(f)
+            if isinstance(cached, dict) and cached:
+                return cached
+        except Exception:
+            pass
 
     r = MSE.session.get(
         "https://open.mse.mn/securities",
@@ -155,7 +154,7 @@ def build_ticker_map(force_refresh=False):
             if len(links) >= 2:
                 m = re.search(r"/securities/(\d+)", links[0].get("href", ""))
                 if m:
-                    ticker_map[links[0].get_text(strip=True)] = {
+                    ticker_map[links[0].get_text(strip=True).upper()] = {
                         "id": int(m.group(1)),
                         "name": links[1].get_text(strip=True),
                     }
@@ -166,7 +165,7 @@ def build_ticker_map(force_refresh=False):
 
 def _fix_isolated_spikes(df, spike_ratio=1.8):
     """Open, Close, High, Low багана тус бүр дээр ганц мөрийн огцом гажуудлыг
-    бие даан шалгаж, хөрш хоёр мөрийн дунджаар засна."""
+    хөрш хоёр мөрийн дунджаар засна."""
     df = df.reset_index(drop=True)
     n = len(df)
     if n < 3:
@@ -235,12 +234,28 @@ def prepare_ohlc(df):
         if col in out.columns:
             out[col] = pandas.to_numeric(out[col], errors="coerce")
 
-    out = out.dropna(subset=["Date", "Open", "Close"]).sort_values("Date").reset_index(drop=True)
+    # Дутуу огноо/үнэ, <= 0 үнэ болон давхардсан огноог цэвэрлэнэ
+    out = out.dropna(subset=["Date", "Open", "Close"])
+    out = out[(out["Open"] > 0) & (out["Close"] > 0)]
+    out = out.sort_values("Date").drop_duplicates(subset=["Date"], keep="last").reset_index(drop=True)
     if out.empty:
         return out
 
+    if "High" not in out.columns:
+        out["High"] = numpy.nan
+    if "Low" not in out.columns:
+        out["Low"] = numpy.nan
+
+    out.loc[out["High"] <= 0, "High"] = numpy.nan
+    out.loc[out["Low"] <= 0, "Low"] = numpy.nan
     out["High"] = out["High"].fillna(out[["Open", "Close"]].max(axis=1))
     out["Low"] = out["Low"].fillna(out[["Open", "Close"]].min(axis=1))
+    out["High"] = out[["High", "Open", "Close"]].max(axis=1)
+    out["Low"] = out[["Low", "Open", "Close"]].min(axis=1)
+
+    if "Volume" in out.columns:
+        out.loc[out["Volume"] < 0, "Volume"] = numpy.nan
+
     out = _fix_isolated_spikes(out)
     out = _adjust_for_splits(out)
     return out
@@ -324,6 +339,21 @@ def resample_ohlc(df, timeframe):
 # ======================================================================
 # 4. ИНДИКАТОРУУД (Үндсэн + Volume MA20, RSI 14, MACD 12/26/9)
 # ======================================================================
+def _dedupe_zones(zones, max_count):
+    """Давхардсан түвшний бүсүүдийг шүүж, хамгийн сүүлийн ялгаатай бүсүүдийг үлдээнэ."""
+    kept = []
+    for z in sorted(zones, key=lambda item: item["start"], reverse=True):
+        overlaps = any(
+            z["bottom"] <= k["top"] and z["top"] >= k["bottom"]
+            for k in kept
+        )
+        if not overlaps:
+            kept.append(z)
+        if len(kept) >= max_count:
+            break
+    return sorted(kept, key=lambda item: item["start"])
+
+
 def compute_indicators(df):
     df = df.reset_index(drop=True)
     n = len(df)
@@ -366,7 +396,12 @@ def compute_indicators(df):
             cur = -1
         hilo[i] = cur
     df["Hilo"] = hilo
-    df["GHLA"] = numpy.where(df["Hilo"] == -1, df["Hi_SMA"].shift(1), df["Lo_SMA"].shift(1))
+    # Hilo тодорхойлогдоогүй (NaN) анхны мөрүүд дээр GHLA-г NaN үлдээнэ
+    df["GHLA"] = numpy.where(
+        df["Hilo"] == -1,
+        df["Hi_SMA"].shift(1),
+        numpy.where(df["Hilo"] == 1, df["Lo_SMA"].shift(1), numpy.nan),
+    )
     df["Buy"] = (df["Hilo"] == 1) & (df["Hilo"].shift(1) == -1)
     df["Sell"] = (df["Hilo"] == -1) & (df["Hilo"].shift(1) == 1)
 
@@ -412,21 +447,42 @@ def compute_indicators(df):
     )
     df["ATR"] = tr.rolling(atr_len).mean()
 
-    def pivot_high(s, l, r):
+    def pivot_high(s, l_bars, r_bars):
         v = s.values
         out = [numpy.nan] * len(v)
-        for i in range(l, len(v) - r):
-            w = v[i - l:i + r + 1]
-            if v[i] == numpy.nanmax(w):
+        for i in range(l_bars, len(v) - r_bars):
+            if numpy.isnan(v[i]):
+                continue
+            w = v[i - l_bars : i + r_bars + 1]
+            w_max = numpy.nanmax(w)
+            w_min = numpy.nanmin(w)
+            if w_max <= w_min:
+                continue
+            left_w = v[i - l_bars : i]
+            right_w = v[i + 1 : i + r_bars + 1]
+            if numpy.all(numpy.isnan(left_w)) or numpy.all(numpy.isnan(right_w)):
+                continue
+            # Тэгш тавцан (хөдөлгөөнгүй үнэ) дээр зөвхөн эхний цэг нэг удаа бүртгэгдэнэ
+            if v[i] == w_max and v[i] > numpy.nanmax(left_w) and v[i] >= numpy.nanmax(right_w):
                 out[i] = v[i]
         return out
 
-    def pivot_low(s, l, r):
+    def pivot_low(s, l_bars, r_bars):
         v = s.values
         out = [numpy.nan] * len(v)
-        for i in range(l, len(v) - r):
-            w = v[i - l:i + r + 1]
-            if v[i] == numpy.nanmin(w):
+        for i in range(l_bars, len(v) - r_bars):
+            if numpy.isnan(v[i]):
+                continue
+            w = v[i - l_bars : i + r_bars + 1]
+            w_max = numpy.nanmax(w)
+            w_min = numpy.nanmin(w)
+            if w_max <= w_min:
+                continue
+            left_w = v[i - l_bars : i]
+            right_w = v[i + 1 : i + r_bars + 1]
+            if numpy.all(numpy.isnan(left_w)) or numpy.all(numpy.isnan(right_w)):
+                continue
+            if v[i] == w_min and v[i] < numpy.nanmin(left_w) and v[i] <= numpy.nanmin(right_w):
                 out[i] = v[i]
         return out
 
@@ -451,7 +507,7 @@ def compute_indicators(df):
     zones = []
     for idx in df.index[df["PivotHigh"].notna()]:
         b = band_series.iloc[idx]
-        if pandas.isna(b):
+        if pandas.isna(b) or b <= 0:
             continue
         price = df["PivotHigh"].iloc[idx]
         if not local_ok(idx, price):
@@ -464,7 +520,7 @@ def compute_indicators(df):
         })
     for idx in df.index[df["PivotLow"].notna()]:
         b = band_series.iloc[idx]
-        if pandas.isna(b):
+        if pandas.isna(b) or b <= 0:
             continue
         price = df["PivotLow"].iloc[idx]
         if not local_ok(idx, price):
@@ -476,8 +532,8 @@ def compute_indicators(df):
             "bottom": price - b,
         })
 
-    res_zones = sorted([z for z in zones if z["type"] == "resistance"], key=lambda z: z["start"])[-n_piv:]
-    sup_zones = sorted([z for z in zones if z["type"] == "support"], key=lambda z: z["start"])[-n_piv:]
+    res_zones = _dedupe_zones([z for z in zones if z["type"] == "resistance"], n_piv)
+    sup_zones = _dedupe_zones([z for z in zones if z["type"] == "support"], n_piv)
 
     return df, res_zones, sup_zones
 
@@ -497,6 +553,10 @@ def _format_volume(val, _pos=None):
 
 
 def _find_empty_region(df, zones, n, y_bottom, y_top, grid_rows=48):
+    price_range = y_top - y_bottom
+    if n <= 0 or price_range <= 0:
+        return max(n / 2.0, 0.5), y_bottom, max(n * 0.5, 1.0), max(price_range, 1.0)
+
     ink_top = numpy.full(n, -numpy.inf)
     ink_bottom = numpy.full(n, numpy.inf)
     for col in ("High", "BB_Upper", "GHLA", "MA7", "MA29", "MA99", "BJ5", "BJ9", "BJ21"):
@@ -511,7 +571,6 @@ def _find_empty_region(df, zones, n, y_bottom, y_top, grid_rows=48):
             ink_top[s:] = numpy.fmax(ink_top[s:], z["top"])
             ink_bottom[s:] = numpy.fmin(ink_bottom[s:], z["bottom"])
 
-    price_range = y_top - y_bottom
     pad = price_range * 0.05
     ink_top = ink_top + pad
     ink_bottom = ink_bottom - pad
@@ -552,8 +611,8 @@ def _draw_watermark(fig, ax, cx, cy, width_bars, height_data):
     ax_bbox = ax.get_window_extent()
     xlim = ax.get_xlim()
     ylim = ax.get_ylim()
-    px_per_xdata = ax_bbox.width / (xlim[1] - xlim[0])
-    px_per_ydata = ax_bbox.height / (ylim[1] - ylim[0])
+    px_per_xdata = ax_bbox.width / max(xlim[1] - xlim[0], 1e-9)
+    px_per_ydata = ax_bbox.height / max(ylim[1] - ylim[0], 1e-9)
     dpi = fig.dpi
 
     words = [("openmind", "#333333"), ("MSE", "#00A651")]
@@ -607,6 +666,9 @@ def _draw_watermark(fig, ax, cx, cy, width_bars, height_data):
 # ======================================================================
 def plot_chart(df, res_zones, sup_zones, ticker, name, timeframe, window=150):
     n_total = len(df)
+    if n_total == 0:
+        raise ValueError(f"{ticker} ({timeframe}) чарт зурах өгөгдөл хоосон байна.")
+
     dplot = df.iloc[-window:].reset_index(drop=True) if n_total > window else df.copy()
     offset = n_total - len(dplot)
     n = len(dplot)
@@ -658,7 +720,10 @@ def plot_chart(df, res_zones, sup_zones, ticker, name, timeframe, window=150):
     for i in range(1, n):
         if numpy.isnan(ghla[i]) or numpy.isnan(ghla[i - 1]):
             continue
-        col = "#00A651" if dplot["Hilo"].iloc[i] == 1 else "#E4002B"
+        hilo_i = dplot["Hilo"].iloc[i]
+        if pandas.isna(hilo_i):
+            continue
+        col = "#00A651" if hilo_i == 1 else "#E4002B"
         ax_price.plot(x[i - 1:i + 1], ghla[i - 1:i + 1], color=col, lw=1.8)
 
     candle_colors = ["#089981" if c >= o else "#F23645"
@@ -775,9 +840,8 @@ def plot_chart(df, res_zones, sup_zones, ticker, name, timeframe, window=150):
     ax_macd.set_xticklabels(dplot["Date"].dt.strftime("%Y-%m-%d").iloc[tick_idx], rotation=30, ha="right")
     ax_macd.set_xlim(x_min, x_max)
 
-    # --- Layout тогтоосны ДАРАА үндсэн панел дээр watermark зурна ---
-    fig.tight_layout()
-    fig.subplots_adjust(hspace=0.08)
+    # tight_layout анхааруулгаас зайлсхийж тогтмол зай тохируулна
+    fig.subplots_adjust(left=0.06, right=0.94, top=0.95, bottom=0.08, hspace=0.08)
 
     y_bottom, y_top = ax_price.get_ylim()
     all_zones = [
